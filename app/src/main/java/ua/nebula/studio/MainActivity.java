@@ -7,6 +7,13 @@ import android.net.Uri;
 import android.security.keystore.*;
 import android.webkit.*;
 import android.widget.*;
+import android.view.View;
+import android.view.Gravity;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.content.res.ColorStateList;
+import android.graphics.drawable.GradientDrawable;
+import android.text.TextUtils;
 import android.util.Base64;
 import org.json.*;
 import java.io.*;
@@ -22,6 +29,19 @@ import java.util.zip.*;
 
 public class MainActivity extends Activity {
     private WebView ui, preview;
+    private FrameLayout activityRoot;
+    private LinearLayout previewOverlay;
+    private TextView previewStatus, previewPathLabel, previewEmpty;
+    private Button previewAutoButton;
+    private ProgressBar previewProgress;
+    private final Handler previewHandler=new Handler(Looper.getMainLooper());
+    private final ExecutorService previewIO=Executors.newSingleThreadExecutor();
+    private boolean previewAuto=true;
+    private File previewRoot;
+    private String previewPath="", lastActivity="Готово", lastPreviewError="";
+    private long previewGeneration=0, lastPreviewConsole=0;
+    private int previewRevision=0;
+    private final Runnable previewRefresh=()->refreshPreview(false);
     private final ExecutorService worker = Executors.newSingleThreadExecutor();
     private volatile boolean busy=false, stop=false;
     private volatile HttpURLConnection activeAI;
@@ -48,10 +68,21 @@ public class MainActivity extends Activity {
                 return new WebResourceResponse("text/plain","UTF-8",new ByteArrayInputStream(new byte[0]));
             }
         });
-        ui.setWebChromeClient(new WebChromeClient());ui.addJavascriptInterface(new Bridge(),"Studio");setContentView(ui);ui.loadUrl("file:///android_asset/index.html");
+        ui.setWebChromeClient(new WebChromeClient());ui.addJavascriptInterface(new Bridge(),"Studio");activityRoot=new FrameLayout(this);activityRoot.addView(ui,new FrameLayout.LayoutParams(-1,-1));setContentView(activityRoot);ui.loadUrl("file:///android_asset/index.html");
     }
     static JSONObject obj(Object... kv) throws JSONException {JSONObject j=new JSONObject();for(int i=0;i<kv.length;i+=2)j.put((String)kv[i],kv[i+1]);return j;}
-    void send(String type, JSONObject data){runOnUiThread(()->ui.evaluateJavascript("window.receive("+JSONObject.quote(type)+","+data.toString()+")",null));}
+    void send(String type, JSONObject data){runOnUiThread(()->{
+        if(ui==null||isFinishing()||isDestroyed())return;
+        ui.evaluateJavascript("window.receive("+JSONObject.quote(type)+","+data.toString()+")",null);
+        if(type.equals("event")||type.equals("error"))lastActivity=data.optString("text");
+        if(type.equals("change"))lastActivity="Змінено: "+data.optString("path");
+        if(type.equals("busy")&&data.optString("text").equals("true"))lastActivity="Агент працює…";
+        if(previewOverlay!=null){
+            if(type.equals("event")||type.equals("error")||type.equals("change")||type.equals("busy"))updatePreviewStatus();
+            if(type.equals("change"))schedulePreviewRefresh();
+            if(type.equals("busy")&&data.optString("text").equals("false")&&previewPath.isEmpty())schedulePreviewRefresh();
+        }
+    });}
     void message(String type,String s){try{send(type,obj("text",s));}catch(Exception ignored){}}
     void event(String s){message("event",s);}
     interface Job {void run() throws Exception;}
@@ -177,14 +208,14 @@ public class MainActivity extends Activity {
         }
         if(n.equals("list_files")){event("Переглянуто дерево файлів");return new JSONArray(files(current).keySet()).toString();}
         String p=a.getString("path");File f=file(current,p);if(f.isFile()&&f.length()>MAXFILE)throw new IOException("Файл завеликий");byte[] old=f.isFile()?Files.readAllBytes(f.toPath()):new byte[0];if(old.length>MAXFILE||binary(old))throw new IOException("Бінарний або завеликий файл");
-        if(n.equals("read_file")){if(!f.isFile())throw new IOException("Файл не знайдено");event("Прочитано "+p);if(old.length>160000)throw new IOException("Файл перевищує ліміт читання 160 КБ");return utf(old);}
+        if(n.equals("read_file")){event("Читаю файл "+p);if(!f.isFile())throw new IOException("Файл не знайдено");event("Прочитано "+p);if(old.length>160000)throw new IOException("Файл перевищує ліміт читання 160 КБ");return utf(old);}
         if(!mode.equals("Agent"))throw new IOException("Режим лише для читання");
         String before=utf(old),after;boolean exists=f.isFile();
         if(n.equals("write_file"))after=a.getString("content");
         else if(n.equals("replace_text")){String from=a.getString("old_text");int pos=before.indexOf(from);if(from.isEmpty()||pos<0||before.indexOf(from,pos+from.length())>=0)throw new IOException("Фрагмент не знайдено або не унікальний");after=before.substring(0,pos)+a.getString("new_text")+before.substring(pos+from.length());}
-        else if(n.equals("delete_file")){if(!exists)throw new IOException("Файл не знайдено");if(!approve("Видалити файл?",p))return "Deletion denied";if(!f.delete())throw new IOException("Не вдалося видалити");change(p,"deleted",before,"");return "Deleted "+p;}
+        else if(n.equals("delete_file")){if(!exists)throw new IOException("Файл не знайдено");event("Очікую підтвердження видалення "+p);if(!approve("Видалити файл?",p))return "Deletion denied";event("Видаляю "+p);if(!f.delete())throw new IOException("Не вдалося видалити");change(p,"deleted",before,"");return "Deleted "+p;}
         else throw new IOException("Невідомий інструмент");
-        write(current,p,after.getBytes(StandardCharsets.UTF_8));change(p,exists?"modified":"added",before,after);return "Saved "+p;
+        event((exists?"Редагую ":"Створюю ")+p);write(current,p,after.getBytes(StandardCharsets.UTF_8));change(p,exists?"modified":"added",before,after);return "Saved "+p;
     }
     void change(String p,String kind,String before,String after)throws Exception{
         String[] x=before.isEmpty()?new String[0]:before.split("\\n",-1),y=after.isEmpty()?new String[0]:after.split("\\n",-1);
@@ -234,7 +265,7 @@ public class MainActivity extends Activity {
         try{for(int i=0;i<tree.length();i++){checkStop();JSONObject e=tree.getJSONObject(i);String p=e.getString("path");if(!allowed(p)||e.optString("type").equals("tree"))continue;if(!e.optString("type").equals("blob")||e.optString("mode").equals("120000"))throw new IOException("Симлінки та submodules поки не підтримуються: "+p);if(++count>3000||e.optLong("size")>MAXFILE)throw new IOException("Репозиторій перевищує ліміти V1");total+=e.optLong("size");if(total>MAXPROJECT)throw new IOException("Репозиторій понад 80 МБ");event("GitHub: отримання "+p);JSONObject blob=gh("GET",base+"/git/blobs/"+e.getString("sha"),null);byte[] data=Base64.decode(blob.getString("content"),Base64.DEFAULT);write(temp,p,data);}
             if(!files(current).isEmpty()){if(!approve("Замінити локальний проєкт?","Спочатку буде створена резервна копія. GitHub: "+r+" / "+b))return;backup(false);}
             checkStop();File old=new File(projects,".previous-"+UUID.randomUUID());if(!current.renameTo(old))throw new IOException("Не вдалося перемістити поточний проєкт");if(!temp.renameTo(current)){old.renameTo(current);throw new IOException("Не вдалося замінити проєкт");}remove(old);
-            prefs.edit().putString("repo:"+current.getName(),r).putString("branch:"+current.getName(),b).putString("sha:"+current.getName(),sha).apply();event("GitHub завантажено: "+sha.substring(0,7));
+            prefs.edit().putString("repo:"+current.getName(),r).putString("branch:"+current.getName(),b).putString("sha:"+current.getName(),sha).apply();event("GitHub завантажено: "+sha.substring(0,7));runOnUiThread(MainActivity.this::schedulePreviewRefresh);
         }finally{if(temp.exists())remove(temp);}
     }
     String gitBlobSha(byte[] data)throws Exception{MessageDigest d=MessageDigest.getInstance("SHA-1");d.update(("blob "+data.length+"\u0000").getBytes(StandardCharsets.UTF_8));StringBuilder s=new StringBuilder();for(byte b:d.digest(data))s.append(String.format(Locale.ROOT,"%02x",b&255));return s.toString();}
@@ -254,18 +285,112 @@ public class MainActivity extends Activity {
     void workflows(String r)throws Exception{JSONObject x=gh("GET",ghRepo(r)+"/actions/workflows?per_page=100",null);send("workflows",obj("items",x.getJSONArray("workflows")));}
     void runs(String r)throws Exception{JSONObject x=gh("GET",ghRepo(r)+"/actions/runs?per_page=15",null);send("runs",obj("items",x.getJSONArray("workflow_runs")));}
     String dispatch(String r,String b,String id)throws Exception{if(!id.matches("[0-9]+"))throw new IOException("Некоректний workflow");if(!approve("Запустити GitHub Actions?","Repo: "+r+"\nBranch: "+b+"\nWorkflow: "+id+"\nЗапуск може витрачати хвилини GitHub Actions."))return "Dispatch cancelled by user";gh("POST",ghRepo(r)+"/actions/workflows/"+id+"/dispatches",obj("ref",b));event("Запит запуску прийнятий GitHub");runs(r);return "Workflow dispatch accepted; not yet completed";}
-    void preview(String path)throws Exception{File target=file(current,path);if(!target.isFile()||!path.endsWith(".html"))throw new IOException("Оберіть HTML-файл");File root=current;runOnUiThread(()->{
-        LinearLayout layout=new LinearLayout(this);layout.setOrientation(LinearLayout.VERTICAL);Button back=new Button(this);back.setText("← До редактора");layout.addView(back);preview=new WebView(this);preview.getSettings().setJavaScriptEnabled(true);preview.getSettings().setAllowFileAccess(false);preview.getSettings().setAllowContentAccess(false);preview.getSettings().setBlockNetworkLoads(true);preview.getSettings().setDomStorageEnabled(false);
-        preview.setWebViewClient(new WebViewClient(){@Override public boolean shouldOverrideUrlLoading(WebView w,WebResourceRequest r){return true;}@Override public WebResourceResponse shouldInterceptRequest(WebView w,WebResourceRequest r){try{Uri u=r.getUrl();if(!"https".equals(u.getScheme())||!"preview.nebula.invalid".equals(u.getHost()))throw new IOException();String p=u.getPath().substring(1);File f=file(root,p);String mime=URLConnection.guessContentTypeFromName(p);if(p.endsWith(".js")||p.endsWith(".mjs"))mime="application/javascript";if(p.endsWith(".css"))mime="text/css";if(p.endsWith(".glb"))mime="model/gltf-binary";return new WebResourceResponse(mime==null?"application/octet-stream":mime,"UTF-8",new FileInputStream(f));}catch(Exception e){return new WebResourceResponse("text/plain","UTF-8",new ByteArrayInputStream(new byte[0]));}}});
-        preview.setWebChromeClient(new WebChromeClient(){@Override public boolean onConsoleMessage(ConsoleMessage m){event("Preview · "+m.messageLevel()+": "+m.message()+" ("+m.lineNumber()+")");return true;}});layout.addView(preview,new LinearLayout.LayoutParams(-1,0,1));back.setOnClickListener(v->closePreview());setContentView(layout);preview.loadUrl("https://preview.nebula.invalid/"+Uri.encode(path,"/"));
+    int dp(float v){return Math.round(v*getResources().getDisplayMetrics().density);}
+    GradientDrawable bg(int color,int stroke,int radius){GradientDrawable g=new GradientDrawable();g.setColor(color);g.setCornerRadius(dp(radius));if(stroke!=0)g.setStroke(dp(1),stroke);return g;}
+    TextView previewText(String text,int size,int color){TextView v=new TextView(this);v.setText(text);v.setTextSize(size);v.setTextColor(color);return v;}
+    Button previewButton(String label,View.OnClickListener listener){
+        Button b=new Button(this);b.setText(label);b.setAllCaps(false);b.setTextSize(13);b.setTextColor(0xffeae6ff);b.setMinHeight(dp(40));b.setMinimumHeight(0);b.setMinWidth(0);b.setMinimumWidth(0);b.setPadding(dp(10),0,dp(10),0);b.setBackground(bg(0xff212438,0xff34364c,11));b.setOnClickListener(listener);return b;
+    }
+    void addPreviewControl(LinearLayout row,Button button){LinearLayout.LayoutParams lp=new LinearLayout.LayoutParams(-2,dp(40));lp.rightMargin=dp(6);row.addView(button,lp);}
+    void updatePreviewStatus(){
+        if(previewStatus==null)return;
+        String suffix=previewRevision==0?"":" · оновлення "+previewRevision;
+        previewStatus.setText((busy?"● "+lastActivity:"● Готово до перегляду")+suffix);
+        previewStatus.setTextColor(busy?0xffc7b4ff:0xff7be5b6);
+    }
+    void schedulePreviewRefresh(){
+        if(previewOverlay==null||!previewAuto)return;
+        previewHandler.removeCallbacks(previewRefresh);
+        previewHandler.postDelayed(previewRefresh,850);
+    }
+    String chooseEntry(File root,String preferred)throws Exception{
+        if(!preferred.isEmpty()&&preferred.toLowerCase(Locale.ROOT).endsWith(".html")&&file(root,preferred).isFile())return preferred;
+        for(String candidate:new String[]{"index.html","public/index.html","dist/index.html","src/index.html"})if(file(root,candidate).isFile())return candidate;
+        for(String path:files(root).keySet())if(path.toLowerCase(Locale.ROOT).endsWith(".html"))return path;
+        return "";
+    }
+    void refreshPreview(boolean manual){
+        if(previewOverlay==null||previewRoot==null)return;
+        final File root=previewRoot;final String preferred=previewPath;final long generation=++previewGeneration;
+        previewProgress.setVisibility(View.VISIBLE);
+        previewIO.execute(()->{
+            String entry="";
+            try{entry=chooseEntry(root,preferred);}catch(Exception ignored){}
+            final String result=entry;
+            runOnUiThread(()->{
+                if(previewOverlay==null||generation!=previewGeneration||!root.equals(previewRoot))return;
+                if(result.isEmpty()){previewPath="";previewPathLabel.setText("Очікуємо HTML-файл");previewEmpty.setVisibility(View.VISIBLE);preview.setVisibility(View.INVISIBLE);previewProgress.setVisibility(View.GONE);return;}
+                previewPath=result;previewPathLabel.setText(result);previewEmpty.setVisibility(View.GONE);preview.setVisibility(View.VISIBLE);
+                previewRevision++;updatePreviewStatus();
+                // Cache-busting main document and no-store response headers for all local assets.
+                preview.loadUrl("https://preview.nebula.invalid/"+Uri.encode(result,"/")+"?nebulaRevision="+previewRevision);
+            });
+        });
+    }
+    void pickPreviewEntry(){
+        if(previewRoot==null)return;File root=previewRoot;previewIO.execute(()->{
+            ArrayList<String> html=new ArrayList<>();try{for(String p:files(root).keySet())if(p.toLowerCase(Locale.ROOT).endsWith(".html"))html.add(p);}catch(Exception ignored){}
+            runOnUiThread(()->{if(previewOverlay==null||!root.equals(previewRoot))return;if(html.isEmpty()){previewStatus.setText("HTML-файлів ще немає");return;}new AlertDialog.Builder(this).setTitle("Сторінка для Preview").setItems(html.toArray(new String[0]),(d,n)->{previewPath=html.get(n);refreshPreview(true);}).setNegativeButton("Закрити",null).show();});
+        });
+    }
+    WebResourceResponse previewResponse(File root,WebResourceRequest request){
+        try{
+            Uri u=request.getUrl();if(!"https".equals(u.getScheme())||!"preview.nebula.invalid".equals(u.getHost())||!"GET".equals(request.getMethod()))throw new IOException();
+            String p=u.getPath().substring(1);File f=file(root,p);if(!f.isFile()||f.length()>MAXFILE)throw new IOException();
+            String mime=URLConnection.guessContentTypeFromName(p);if(p.toLowerCase(Locale.ROOT).endsWith(".html"))mime="text/html";if(p.endsWith(".js")||p.endsWith(".mjs"))mime="application/javascript";if(p.endsWith(".css"))mime="text/css";if(p.endsWith(".glb"))mime="model/gltf-binary";if(p.endsWith(".gltf"))mime="model/gltf+json";if(p.endsWith(".wasm"))mime="application/wasm";if(p.endsWith(".svg"))mime="image/svg+xml";
+            Map<String,String> headers=new HashMap<>();headers.put("Cache-Control","no-store");headers.put("X-Content-Type-Options","nosniff");
+            // Restrict generated documents to this local origin. No network, bridge, forms or external frames.
+            headers.put("Content-Security-Policy","default-src 'self' data: blob:; script-src 'self' 'unsafe-inline' 'unsafe-eval' blob:; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' data: blob:; connect-src 'self'; worker-src 'self' blob:; frame-src 'none'; form-action 'none'; base-uri 'self';");
+            return new WebResourceResponse(mime==null?"application/octet-stream":mime,"UTF-8",200,"OK",headers,new FileInputStream(f));
+        }catch(Exception e){return new WebResourceResponse("text/plain","UTF-8",404,"Not Found",Collections.singletonMap("Cache-Control","no-store"),new ByteArrayInputStream(new byte[0]));}
+    }
+    void preview(String path){runOnUiThread(()->{
+        if(isFinishing()||isDestroyed())return;
+        if(previewOverlay!=null){if(!path.isEmpty())previewPath=path;refreshPreview(true);return;}
+        previewRoot=current;previewPath=path;previewRevision=0;lastPreviewError="";previewAuto=true;
+        final File root=previewRoot;
+        previewOverlay=new LinearLayout(this);previewOverlay.setOrientation(LinearLayout.VERTICAL);previewOverlay.setBackgroundColor(0xff10111a);previewOverlay.setClickable(true);
+        LinearLayout top=new LinearLayout(this);top.setOrientation(LinearLayout.VERTICAL);top.setPadding(dp(14),dp(10),dp(14),dp(9));top.setBackgroundColor(0xff171925);
+        LinearLayout titleRow=new LinearLayout(this);titleRow.setOrientation(LinearLayout.HORIZONTAL);titleRow.setGravity(Gravity.CENTER_VERTICAL);
+        addPreviewControl(titleRow,previewButton("‹ Чат",v->closePreview()));
+        TextView title=previewText("Live Preview",19,0xfff0efff);title.setTypeface(Typeface.DEFAULT,Typeface.BOLD);titleRow.addView(title,new LinearLayout.LayoutParams(0,-2,1));
+        addPreviewControl(titleRow,previewButton("↻",v->{previewHandler.removeCallbacks(previewRefresh);refreshPreview(true);}));
+        top.addView(titleRow);
+        LinearLayout controls=new LinearLayout(this);controls.setOrientation(LinearLayout.HORIZONTAL);controls.setGravity(Gravity.CENTER_VERTICAL);
+        previewPathLabel=previewText("Вибір сторінки…",12,0xffaeb2c8);previewPathLabel.setSingleLine(true);previewPathLabel.setEllipsize(TextUtils.TruncateAt.END);controls.addView(previewPathLabel,new LinearLayout.LayoutParams(0,-2,1));
+        addPreviewControl(controls,previewButton("HTML",v->pickPreviewEntry()));
+        previewAutoButton=previewButton("● Auto",v->{previewAuto=!previewAuto;previewAutoButton.setText(previewAuto?"● Auto":"○ Manual");if(previewAuto)refreshPreview(true);else previewHandler.removeCallbacks(previewRefresh);});addPreviewControl(controls,previewAutoButton);
+        top.addView(controls);previewStatus=previewText("",12,0xffbda9ff);previewStatus.setMaxLines(2);top.addView(previewStatus);
+        previewOverlay.addView(top,new LinearLayout.LayoutParams(-1,-2));
+        previewProgress=new ProgressBar(this,null,android.R.attr.progressBarStyleHorizontal);previewProgress.setIndeterminate(true);previewProgress.setIndeterminateTintList(ColorStateList.valueOf(0xffa98bff));previewOverlay.addView(previewProgress,new LinearLayout.LayoutParams(-1,dp(3)));
+        FrameLayout content=new FrameLayout(this);previewOverlay.addView(content,new LinearLayout.LayoutParams(-1,0,1));
+        preview=new WebView(this);preview.setBackgroundColor(0xff10111a);WebSettings settings=preview.getSettings();settings.setJavaScriptEnabled(true);settings.setAllowFileAccess(false);settings.setAllowContentAccess(false);settings.setBlockNetworkLoads(true);settings.setDomStorageEnabled(false);settings.setCacheMode(WebSettings.LOAD_NO_CACHE);settings.setJavaScriptCanOpenWindowsAutomatically(false);settings.setSupportMultipleWindows(false);settings.setMediaPlaybackRequiresUserGesture(true);settings.setMixedContentMode(WebSettings.MIXED_CONTENT_NEVER);settings.setUseWideViewPort(true);settings.setLoadWithOverviewMode(true);
+        preview.setWebViewClient(new WebViewClient(){
+            @Override public boolean shouldOverrideUrlLoading(WebView w,WebResourceRequest r){Uri u=r.getUrl();boolean local="https".equals(u.getScheme())&&"preview.nebula.invalid".equals(u.getHost());return !local;}
+            @Override public WebResourceResponse shouldInterceptRequest(WebView w,WebResourceRequest r){return previewResponse(root,r);}
+            @Override public void onPageStarted(WebView w,String url,android.graphics.Bitmap icon){if(w==preview&&previewProgress!=null)previewProgress.setVisibility(View.VISIBLE);}
+            @Override public void onPageFinished(WebView w,String url){if(w!=preview)return;previewProgress.setVisibility(View.GONE);try{Uri u=Uri.parse(url);if("preview.nebula.invalid".equals(u.getHost())&&u.getPath()!=null&&u.getPath().endsWith(".html")){previewPath=u.getPath().substring(1);previewPathLabel.setText(previewPath);}}catch(Exception ignored){}updatePreviewStatus();}
+            @Override public void onReceivedError(WebView w,WebResourceRequest r,WebResourceError e){if(w==preview&&r.isForMainFrame()){previewProgress.setVisibility(View.GONE);previewStatus.setText("Preview: "+e.getDescription());}}
+        });
+        preview.setWebChromeClient(new WebChromeClient(){@Override public boolean onConsoleMessage(ConsoleMessage m){long now=SystemClock.elapsedRealtime();if(m.messageLevel()==ConsoleMessage.MessageLevel.ERROR&&now-lastPreviewConsole>1000&&!m.message().equals(lastPreviewError)){lastPreviewConsole=now;lastPreviewError=m.message();String msg=m.message();if(msg.length()>400)msg=msg.substring(0,400);event("Preview · "+msg+" (рядок "+m.lineNumber()+")");}return true;}});
+        content.addView(preview,new FrameLayout.LayoutParams(-1,-1));previewEmpty=previewText("✧\nОчікуємо результат\n\nЩойно Agent створить HTML,\nсторінка відкриється автоматично.",17,0xffb4a0eb);previewEmpty.setGravity(Gravity.CENTER);previewEmpty.setBackgroundColor(0xff10111a);content.addView(previewEmpty,new FrameLayout.LayoutParams(-1,-1));preview.setVisibility(View.INVISIBLE);
+        activityRoot.addView(previewOverlay,new FrameLayout.LayoutParams(-1,-1));ui.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);updatePreviewStatus();refreshPreview(true);
     });}
-    @Override protected void onDestroy(){stop=true;if(activeAI!=null)activeAI.disconnect();worker.shutdownNow();super.onDestroy();}
-    void closePreview(){if(preview!=null){preview.stopLoading();preview.destroy();preview=null;setContentView(ui);}}
-    @Override public void onBackPressed(){if(preview!=null)closePreview();else super.onBackPressed();}
+    @Override protected void onDestroy(){stop=true;if(activeAI!=null)activeAI.disconnect();closePreview();previewIO.shutdownNow();worker.shutdownNow();super.onDestroy();}
+    void closePreview(){
+        if(previewOverlay!=null){previewGeneration++;previewHandler.removeCallbacks(previewRefresh);
+            WebView old=preview;preview=null;if(old!=null){old.stopLoading();android.view.ViewParent parent=old.getParent();if(parent instanceof android.view.ViewGroup)((android.view.ViewGroup)parent).removeView(old);old.destroy();}
+            activityRoot.removeView(previewOverlay);previewOverlay=null;previewRoot=null;previewStatus=null;previewPathLabel=null;previewProgress=null;previewEmpty=null;
+            ui.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+            ui.evaluateJavascript("window.closeLivePreview && window.closeLivePreview()",null);
+        }
+    }
+    @Override public void onBackPressed(){if(previewOverlay!=null)closePreview();else super.onBackPressed();}
     void export(String id)throws Exception{File f=backupPath(id,".zip");if(!f.isFile())throw new IOException("Копію не знайдено");exportFile=f;runOnUiThread(()->{Intent i=new Intent(Intent.ACTION_CREATE_DOCUMENT);i.setType("application/zip");i.addCategory(Intent.CATEGORY_OPENABLE);i.putExtra(Intent.EXTRA_TITLE,"Nebula-"+id+".zip");startActivityForResult(i,EXPORT);});}
     @Override protected void onActivityResult(int requestCode,int resultCode,Intent data){super.onActivityResult(requestCode,resultCode,data);if(resultCode!=RESULT_OK||data==null||data.getData()==null)return;Uri uri=data.getData();if(requestCode==EXPORT&&exportFile!=null){File f=exportFile;job(()->{try(OutputStream out=getContentResolver().openOutputStream(uri)){Files.copy(f.toPath(),out);}event("ZIP експортовано у вибрану папку телефону.");});}else if(requestCode==IMPORT){job(()->{String id=System.currentTimeMillis()+"-"+UUID.randomUUID().toString().substring(0,8);File zip=backupPath(id,".zip");try{Files.write(zip.toPath(),read(getContentResolver().openInputStream(uri),MAXPROJECT));File tmp=unpack(zip);JSONObject m;try(ZipFile z=new ZipFile(zip)){ZipEntry e=z.getEntry("backup.json");m=e==null?obj("description","Імпортована копія"):new JSONObject(utf(read(z.getInputStream(e),1024*1024)));}m.put("id",id);m.put("project",current.getName());m.put("files",files(tmp).size());m.put("size",zip.length());m.put("sha256",hash(zip));m.put("date",m.optString("date",java.time.Instant.now().toString()));Files.write(backupPath(id,".json").toPath(),m.toString().getBytes(StandardCharsets.UTF_8));remove(tmp);event("Копію імпортовано.");}catch(Exception e){zip.delete();throw e;}});}}
     class Bridge{
         @JavascriptInterface public void call(String action,String json){try{JSONObject a=new JSONObject(json);if(action.equals("stop")){stop=true;HttpURLConnection c=activeAI;if(c!=null)c.disconnect();event("Запит зупинки");return;}
+            if(action.equals("preview")){preview(a.optString("path",""));return;}
             job(()->{switch(action){
                 case "state":state();send("history",obj("messages",conversation()));break;
                 case "settings":saveSecret("inferaft",a.optString("api"));saveSecret("github",a.optString("github"));prefs.edit().putBoolean("free",a.optBoolean("free")).apply();event("Налаштування збережено");break;
@@ -279,14 +404,13 @@ public class MainActivity extends Activity {
                 case "clearKeys":if(approve("Видалити ключі?","Збережені Inferaft та GitHub ключі будуть видалені з телефону.")){prefs.edit().remove("secret:inferaft").remove("secret:github").putBoolean("free",false).apply();event("Ключі видалено");}break;
                 case "export":export(a.getString("id"));break;
                 case "import":runOnUiThread(()->{Intent i=new Intent(Intent.ACTION_OPEN_DOCUMENT);i.setType("application/zip");i.addCategory(Intent.CATEGORY_OPENABLE);startActivityForResult(i,IMPORT);});break;
-                case "restore":case "restoreGit":String id=a.getString("id");File zip=backupPath(id,".zip");JSONObject meta=new JSONObject(utf(Files.readAllBytes(backupPath(id,".json").toPath())));if(!hash(zip).equals(meta.getString("sha256")))throw new IOException("Контрольна сума не збігається");File snap=unpack(zip);try{if(action.equals("restoreGit"))push(snap,a.getString("repo"),a.getString("branch"),"restore");else if(approve("Відновити локально?","Поточний стан буде збережено окремою копією.")){backup(false);File old=new File(projects,".previous-"+UUID.randomUUID());if(!current.renameTo(old))throw new IOException("Не вдалося перемістити проєкт");if(!snap.renameTo(current)){old.renameTo(current);throw new IOException("Не вдалося відновити");}remove(old);event("Локальний проєкт відновлено");}}finally{if(snap.exists())remove(snap);}break;
+                case "restore":case "restoreGit":String id=a.getString("id");File zip=backupPath(id,".zip");JSONObject meta=new JSONObject(utf(Files.readAllBytes(backupPath(id,".json").toPath())));if(!hash(zip).equals(meta.getString("sha256")))throw new IOException("Контрольна сума не збігається");File snap=unpack(zip);try{if(action.equals("restoreGit"))push(snap,a.getString("repo"),a.getString("branch"),"restore");else if(approve("Відновити локально?","Поточний стан буде збережено окремою копією.")){backup(false);File old=new File(projects,".previous-"+UUID.randomUUID());if(!current.renameTo(old))throw new IOException("Не вдалося перемістити проєкт");if(!snap.renameTo(current)){old.renameTo(current);throw new IOException("Не вдалося відновити");}remove(old);event("Локальний проєкт відновлено");runOnUiThread(MainActivity.this::schedulePreviewRefresh);}}finally{if(snap.exists())remove(snap);}break;
                 case "pull":pull(a.getString("repo"),a.getString("branch"));break;
                 case "push":push(current,a.getString("repo"),a.getString("branch"),"update");break;
                 case "repoSettings":ghRepo(a.getString("repo"));prefs.edit().putString("repo:"+current.getName(),a.getString("repo")).putString("branch:"+current.getName(),a.getString("branch")).apply();break;
                 case "workflows":workflows(a.getString("repo"));break;
                 case "runs":runs(a.getString("repo"));break;
                 case "dispatch":dispatch(a.getString("repo"),a.getString("branch"),a.getString("id"));break;
-                case "preview":preview(a.getString("path"));break;
                 case "openLink":String url=a.getString("url");if(!url.startsWith("https://github.com/"))throw new IOException("Недозволене посилання");runOnUiThread(()->startActivity(new Intent(Intent.ACTION_VIEW,Uri.parse(url))));break;
                 default:throw new IOException("Невідома операція");
             }});

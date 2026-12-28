@@ -1,4 +1,4 @@
-# Nebula Studio AI · Android v0.1.2
+# Nebula Studio AI · Android v0.1.3
 
 A native Android workspace for local projects and a single coding model, DeepSeek V4.1 Flash via Inferaft. No credentials are embedded in the APK.
 
@@ -14,6 +14,9 @@ GitHub Actions → **Android APK** → Run workflow (or push to main). Download 
 
 ## Rate limits
 For HTTP 429, the app respects Retry-After, applies exponential backoff and jitter, and retries up to three times while keeping the current task context. It stops on explicit quota exhaustion, lengthy cooldowns or 402; provider limits cannot be bypassed. Chat mode now sends no tool schema; choose Agent to edit files.
+
+## Live preview
+Open Preview during an active agent task, even before an HTML file exists. It automatically finds a local HTML entry and refreshes about 850 ms after the last file change. Auto can be paused for interaction; reload and HTML selection are available. Generated pages run in a separate WebView without the Studio bridge, local file access, or network access. Local JS/CSS/assets must be vendored. Refresh restarts the page state, not hot-module replacement. The 3D animated activity indicator shows actual operation events and completed file changes, not private model reasoning or invented percentages.
 
 ## Current MVP scope
 - Chat / Plan / Agent, actual tool-call loop (list/read/create/replace/delete with confirmation), per-operation activity and expandable line change display. Recent user/assistant conversation persists per project; detailed tool event timeline is session-local.
