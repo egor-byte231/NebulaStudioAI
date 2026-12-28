@@ -1,4 +1,4 @@
-# Nebula Studio AI · Android v0.1
+# Nebula Studio AI · Android v0.1.1
 
 A native Android workspace for local projects and a single coding model, DeepSeek V4.1 Flash via Inferaft. No credentials are embedded in the APK.
 
@@ -13,9 +13,9 @@ GitHub Actions → **Android APK** → Run workflow (or push to main). Download 
 5. The backup tab stores locally inside the app, with date, manifest, AI description (when API available) and SHA-256. Export via the Android file picker to Documents/Downloads for copies that survive app removal. Import, verify, restore locally or push to a new GitHub branch after confirmation.
 
 ## Current MVP scope
-- Chat / Plan / Agent, actual tool-call loop (list/read/create/replace/delete with confirmation), per-operation activity and expandable line change display.
+- Chat / Plan / Agent, actual tool-call loop (list/read/create/replace/delete with confirmation), per-operation activity and expandable line change display. Recent user/assistant conversation persists per project; detailed tool event timeline is session-local.
 - Local project selection and text editor, local HTML preview in separate WebView with no bridge.
-- GitHub snapshots via REST, branch commit, workflow listing/dispatch and runs status.
+- GitHub snapshots via REST, branch commit, workflow listing/dispatch and runs status; the agent can inspect runs/jobs and propose a new branch or dispatch (confirmation required).
 - Offline backups and ZIP import/export.
 - Token counters are local and conservative, not the provider's account balance.
 - Native Android Keystore encrypts credentials.
