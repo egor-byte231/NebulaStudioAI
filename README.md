@@ -1,4 +1,4 @@
-# Nebula Studio AI · Android v0.1.4
+# Nebula Studio AI · Android v0.1.5
 
 A native Android workspace for local projects and a single coding model, DeepSeek V4.1 Flash via Inferaft. No credentials are embedded in the APK.
 
@@ -14,6 +14,9 @@ GitHub Actions → **Android APK** → Run workflow (or push to main). Download 
 
 ## Rate limits
 For HTTP 429, the app respects Retry-After, applies exponential backoff and jitter, and retries up to three times while keeping the current task context. It stops on explicit quota exhaustion, lengthy cooldowns or 402; provider limits cannot be bypassed. Chat mode now sends no tool schema; choose Agent to edit files.
+
+## Connection recovery
+DNS, refused connection and no route failures retry the same model request up to five times (2/4/8/16/30 seconds), using Android’s active network on retries. After exhaustion, resume the same in-memory agent session without replaying finished tools. New tasks, project changes and file edits invalidate the paused session. Restarting the process loses the session; already saved files remain. No automatic replay for ambiguous read timeouts.
 
 ## Interaction
 Studio controls do not flash or scale on touch. Keyboard focus remains visible. Generated pages retain their own styling.
