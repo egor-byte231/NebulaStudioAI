@@ -54,7 +54,11 @@ public class MainActivity extends Activity {
         final String project,mode;final JSONArray messages,tools;int step;
         AgentSession(String project,String mode,JSONArray messages,JSONArray tools){this.project=project;this.mode=mode;this.messages=messages;this.tools=tools;}
     }
-    static final class NetworkUnavailable extends IOException {
+    static class ProviderPaused extends IOException {
+        ProviderPaused(String message){super(message);}
+        ProviderPaused(String message,Throwable cause){super(message,cause);}
+    }
+    static final class NetworkUnavailable extends ProviderPaused {
         NetworkUnavailable(Throwable cause){super("Не вдалося відновити з’єднання з Inferaft. Перевірте мережу.",cause);}
     }
     static boolean connectionFailure(Throwable e){
@@ -133,22 +137,36 @@ public class MainActivity extends Activity {
     long usage(int hours)throws Exception{long t=0,cut=System.currentTimeMillis()-hours*3600000L;JSONArray a=ledger();for(int i=0;i<a.length();i++){JSONArray x=a.getJSONArray(i);if(x.getLong(0)>cut)t+=x.getLong(1);}return t;}
     void record(long count)throws Exception{JSONArray a=ledger(),b=new JSONArray();long now=System.currentTimeMillis();for(int i=0;i<a.length();i++)if(a.getJSONArray(i).getLong(0)>now-86400000L)b.put(a.getJSONArray(i));b.put(new JSONArray().put(now).put(count));prefs.edit().putString("usage",b.toString()).apply();}
     static final class RateLimited extends IOException {
-        final long retrySeconds; final boolean quota; final String code;
-        RateLimited(long seconds,boolean quota,String code){super("Inferaft HTTP 429"+(code.isEmpty()?"":" ("+code+")"));this.retrySeconds=seconds;this.quota=quota;this.code=code;}
+        final long retrySeconds; final boolean quota,busy; final String code;
+        RateLimited(long seconds,boolean quota,boolean busy,String code){super("Inferaft HTTP 429"+(code.isEmpty()?"":" ("+code+")"));this.retrySeconds=seconds;this.quota=quota;this.busy=busy;this.code=code;}
     }
     static long retrySeconds(String raw){
         if(raw==null||raw.trim().isEmpty())return 0;
         try{return Math.max(0,Long.parseLong(raw.trim()));}catch(Exception ignored){}
         try{return Math.max(0,(java.time.ZonedDateTime.parse(raw,java.time.format.DateTimeFormatter.RFC_1123_DATE_TIME).toInstant().toEpochMilli()-System.currentTimeMillis()+999)/1000);}catch(Exception ignored){return 0;}
     }
+    static boolean isCapacityBusy(String code){
+        String c=code.toLowerCase(Locale.ROOT);
+        return c.equals("free_daily_busy")||c.contains("busy")||c.contains("overload")||c.contains("capacity");
+    }
+    static boolean isQuotaExhausted(String code,String detail){
+        if(isCapacityBusy(code))return false;
+        String c=code.toLowerCase(Locale.ROOT),d=detail.toLowerCase(Locale.ROOT);
+        if(c.contains("quota")||c.equals("plan_usage_limit")||c.contains("daily_limit")||c.contains("daily_exhausted")||c.contains("5_hour_limit")||c.contains("five_hour_limit")||c.contains("token_limit")||c.contains("free_daily_exhausted"))return true;
+        boolean quotaContext=d.contains("quota")||d.contains("token allowance")||d.contains("daily token")||d.contains("5-hour token")||d.contains("five-hour token")||d.contains("free tokens");
+        return quotaContext&&(d.contains("exhausted")||d.contains("used up")||d.contains("depleted")||d.contains("limit reached")||d.contains("limit exceeded"));
+    }
+    static long cooldownDeadline(long now,long delay){
+        return now+Math.min(delay,(Long.MAX_VALUE-now)/1000L)*1000L;
+    }
     RateLimited rateLimit(HttpURLConnection c){
         long seconds=retrySeconds(c.getHeaderField("Retry-After"));String code="",detail="";
         try{InputStream in=c.getErrorStream();if(in!=null){JSONObject body=new JSONObject(utf(read(in,65536)));JSONObject e=body.optJSONObject("error");if(e==null)e=body;code=e.optString("code","");detail=e.optString("message","");}}catch(Exception ignored){}
-        String reason=(code+" "+detail).toLowerCase(Locale.ROOT);
-        boolean quota=reason.contains("daily")||reason.contains("5-hour")||reason.contains("5_hour")||reason.contains("five.hour")||reason.contains("five hour")||reason.contains("token quota")||reason.contains("free_token")||reason.contains("insufficient_quota")||reason.contains("quota exhausted");
+        boolean busy=isCapacityBusy(code);
+        boolean quota=isQuotaExhausted(code,detail);
         // Only a short machine-readable code is shown; never echo provider error bodies or secrets.
         if(!code.matches("[A-Za-z0-9_.-]{1,60}"))code="";
-        return new RateLimited(seconds,quota,code);
+        return new RateLimited(seconds,quota,busy,code);
     }
     void waitCooldown(long seconds)throws Exception{
         long until=SystemClock.elapsedRealtime()+seconds*1000L;
@@ -184,16 +202,20 @@ public class MainActivity extends Activity {
         JSONObject r=null;int rateAttempts=0,networkAttempts=0;
         while(true){
             checkStop();long persisted=prefs.getLong("apiCooldownUntil",0);long now=System.currentTimeMillis();
-            if(persisted>now){long seconds=(persisted-now+999)/1000;if(seconds>120)throw new IOException("Inferaft просить зачекати "+seconds+" с. Перевірте квоту в консолі.");event("Inferaft: пауза "+seconds+" с до дозволеного запиту");waitCooldown(seconds);}
+            if(persisted>now){long remaining=persisted-now;long seconds=remaining/1000+(remaining%1000==0?0:1);if(seconds>120)throw new ProviderPaused("Inferaft просить зачекати "+seconds+" с. Завдання збережено.");event("Inferaft: пауза "+seconds+" с до дозволеного запиту");waitCooldown(seconds);}
             try{r=request("POST",API,key,body,true,preferActiveNetwork||networkAttempts>0);prefs.edit().remove("apiCooldownUntil").apply();
                 if(networkAttempts>0)event("З’єднання з Inferaft відновлено. Продовжую поточний крок.");
                 break;}
             catch(RateLimited e){
                 int attempt=rateAttempts++;
-                long delay=Math.max(e.retrySeconds,Math.min(120,10L*(1L<<attempt)))+new Random().nextInt(4);
-                prefs.edit().putLong("apiCooldownUntil",System.currentTimeMillis()+Math.min(delay,86400)*1000L).apply();
-                if(e.quota||e.retrySeconds>120||attempt==3)throw new IOException(e.getMessage()+" — "+(e.quota?"сервер повідомляє про квоту; перевірте Inferaft Console":e.retrySeconds>120?"сервер просить зачекати "+e.retrySeconds+" с":"після 3 повторів обмеження залишилось; спробуйте пізніше"));
-                event("Inferaft 429"+(e.code.isEmpty()?"":" ("+e.code+")")+" · повтор "+(attempt+1)+"/3 через "+delay+" с. Контекст завдання збережено.");
+                long baseDelay=Math.max(e.retrySeconds,Math.min(120,10L*(1L<<attempt)));
+                long delay=baseDelay>Long.MAX_VALUE-4?baseDelay:baseDelay+new Random().nextInt(4);
+                if(e.quota)delay=Math.max(delay,60);
+                prefs.edit().putLong("apiCooldownUntil",cooldownDeadline(System.currentTimeMillis(),delay)).apply();
+                String reason=e.busy?"Безкоштовний сервер зайнятий":e.quota?"Сервер повідомляє про вичерпання квоти":"Сервер обмежує частоту запитів";
+                if(e.quota)throw new ProviderPaused(reason+". Перевірте Inferaft Console; автоматичні повтори зупинено.");
+                if(e.retrySeconds>120||attempt==3)throw new ProviderPaused(reason+". Завдання збережено; наступна спроба не раніше ніж через "+delay+" с.");
+                event(reason+" (429) · повтор "+(attempt+1)+"/3 через "+delay+" с. Контекст завдання збережено.");
             }catch(IOException e){
                 checkStop();
                 if(!connectionFailure(e))throw e; // No blind replay after a read timeout or rejected request.
@@ -231,7 +253,7 @@ public class MainActivity extends Activity {
         clearPaused();
         for(int i=session.step;i<20;i++){checkStop();session.step=i;event("DeepSeek аналізує завдання · крок "+(i+1));JSONObject answer;
             try{answer=chat(m,mode.equals("Chat")?null:ts);}
-            catch(NetworkUnavailable e){pausedAgent=session;pauseState();throw e;}String content=answer.optString("content","");if(!content.isEmpty()&&!content.equals("null")){message("assistant",content);remember("assistant",content);}
+            catch(ProviderPaused e){pausedAgent=session;pauseState();throw e;}String content=answer.optString("content","");if(!content.isEmpty()&&!content.equals("null")){message("assistant",content);remember("assistant",content);}
             JSONArray calls=answer.optJSONArray("tool_calls");if(mode.equals("Chat")||calls==null||calls.length()==0)return;
             JSONObject a=obj("role","assistant","content",answer.opt("content")==null?JSONObject.NULL:answer.opt("content"),"tool_calls",calls);if(answer.has("reasoning_content")&&!answer.isNull("reasoning_content"))a.put("reasoning_content",answer.get("reasoning_content"));m.put(a);
             for(int j=0;j<calls.length();j++){checkStop();JSONObject c=calls.getJSONObject(j),fn=c.getJSONObject("function");String result;try{result=toolRun(fn.getString("name"),new JSONObject(fn.getString("arguments")),mode);}catch(Exception e){result="Error: "+safeError(e);event(result);}m.put(obj("role","tool","tool_call_id",c.getString("id"),"content",result));}

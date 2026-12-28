@@ -1,4 +1,4 @@
-# Nebula Studio AI · Android v0.1.5
+# Nebula Studio AI · Android v0.1.6
 
 A native Android workspace for local projects and a single coding model, DeepSeek V4.1 Flash via Inferaft. No credentials are embedded in the APK.
 
@@ -13,7 +13,7 @@ GitHub Actions → **Android APK** → Run workflow (or push to main). Download 
 5. The backup tab stores locally inside the app, with date, manifest, AI description (when API available) and SHA-256. Export via the Android file picker to Documents/Downloads for copies that survive app removal. Import, verify, restore locally or push to a new GitHub branch after confirmation.
 
 ## Rate limits
-For HTTP 429, the app respects Retry-After, applies exponential backoff and jitter, and retries up to three times while keeping the current task context. It stops on explicit quota exhaustion, lengthy cooldowns or 402; provider limits cannot be bypassed. Chat mode now sends no tool schema; choose Agent to edit files.
+For HTTP 429, the app respects Retry-After, applies exponential backoff and jitter, and retries up to three times while keeping the current task context. Capacity errors (including free_daily_busy) are distinct from exhausted allowance. After retry exhaustion, long Retry-After, or explicit quota exhaustion, the task pauses with its in-memory context. Resume honors the stored cooldown; actual quota exhaustion requires checking the console. HTTP 402 stops; provider limits cannot be bypassed. Chat mode now sends no tool schema; choose Agent to edit files.
 
 ## Connection recovery
 DNS, refused connection and no route failures retry the same model request up to five times (2/4/8/16/30 seconds), using Android’s active network on retries. After exhaustion, resume the same in-memory agent session without replaying finished tools. New tasks, project changes and file edits invalidate the paused session. Restarting the process loses the session; already saved files remain. No automatic replay for ambiguous read timeouts.
